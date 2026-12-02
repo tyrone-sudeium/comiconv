@@ -38,7 +38,7 @@ use axum::{
 };
 use comiconv::{Converter, Format};
 use futures_util::Stream;
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::json;
 use std::{
     collections::HashMap,
@@ -128,7 +128,7 @@ fn new_job_id() -> String {
             .unwrap_or(0)
     });
     let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    format!("{:x}{:08x}", *BASE, seq)
+    return format!("{:x}{:08x}", *BASE, seq)
 }
 
 fn router(state: AppState) -> Router {
@@ -377,11 +377,11 @@ async fn download(State(state): State<AppState>, Path(id): Path<String>) -> Resp
     res.headers_mut().insert(header::CONTENT_TYPE, "application/x-cbz".parse().unwrap());
     res.headers_mut().insert(
         header::CONTENT_DISPOSITION,
-        format!("attachment; filename=\"{}\"", utf8_percent_encode(&filename, &NON_ALPHANUMERIC))
-            .parse()
-            .unwrap(),
+        content_disposition(&filename).parse().unwrap(),
     );
     res.headers_mut().insert(header::CONTENT_LENGTH, length.into());
+    // For compatibility, connections close once the file has been sent.
+    res.headers_mut().insert(header::CONNECTION, "close".parse().unwrap());
     res
 }
 
@@ -524,6 +524,45 @@ fn output_name(filename: Option<&str>) -> String {
 
     // No idea why but rust-analyzer specifically gets very mad without using `return format!(...); here`
     return format!("{}.cbz", sanitized.trim());
+}
+
+/// Characters that must be percent-encoded in a RFC 5987 `filename*` value:
+/// everything except ALPHA / DIGIT and `attr-char`.
+const RFC5987_ENCODE: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'!')
+    .remove(b'#')
+    .remove(b'$')
+    .remove(b'&')
+    .remove(b'+')
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'^')
+    .remove(b'_')
+    .remove(b'`')
+    .remove(b'|')
+    .remove(b'~');
+
+/// Builds a RFC 6266 `Content-Disposition` header with the filename given
+/// twice: as a plain ASCII fallback and as a percent-encoded UTF-8 value.
+///
+/// Old browsers (Mobile Safari in particular) do not decode percent-encoding
+/// in the plain `filename` parameter and would save a mangled name, so the
+/// fallback must be ASCII-only. Modern browsers prefer `filename*`.
+fn content_disposition(filename: &str) -> String {
+    let fallback: String = filename
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+        .collect();
+    let fallback = if fallback.trim().is_empty() {
+        "download.cbz".to_string()
+    } else {
+        fallback
+    };
+    return format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        fallback,
+        utf8_percent_encode(filename, &RFC5987_ENCODE)
+    )
 }
 
 const PAGE: &str = r#"<!doctype html>
@@ -848,6 +887,27 @@ mod tests {
         assert_eq!(filename_from_content_disposition(&headers).as_deref(), Some("comic.zip"));
         let empty = HeaderMap::new();
         assert_eq!(filename_from_content_disposition(&empty), None);
+    }
+
+    #[test]
+    fn content_disposition_generation() {
+        // ASCII names stay unencoded in the plain parameter, which old
+        // Safari saves verbatim
+        assert_eq!(
+            content_disposition("test.cbz"),
+            "attachment; filename=\"test.cbz\"; filename*=UTF-8''test.cbz"
+        );
+        // non-ASCII/punctuation gets an ASCII fallback plus an encoded value
+        assert_eq!(
+            content_disposition("møøse & sons; cbz.cbz"),
+            "attachment; filename=\"m__se___sons__cbz.cbz\"; \
+             filename*=UTF-8''m%C3%B8%C3%B8se%20&%20sons%3B%20cbz.cbz"
+        );
+        // an all-symbol name falls back to a safe default
+        assert_eq!(
+            content_disposition("????.cbz"),
+            "attachment; filename=\"____.cbz\"; filename*=UTF-8''%3F%3F%3F%3F.cbz"
+        );
     }
 
     #[test]
