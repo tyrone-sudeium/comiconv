@@ -22,10 +22,15 @@ cargo run --bin comiconv-web 0.0.0.0:8080
 Serves a basic upload webpage on `/`, or it can be used from the CLI like:
 
 ```sh
-# Web-compatible multipart form upload
-curl -F "file=@comic.zip" -F "quality=50" -o comic.cbz "http://localhost:8080/upload"
-# Raw HTTP binary upload/download
-curl --data-binary @comic.zip -o comic.cbz "http://localhost:8080/convert?quality=auto"
+# 1. Upload (multipart form or raw binary body) -> {"id": "<job id>"}
+curl -F "file=@comic.zip" -F "quality=50" "http://localhost:8080/upload"
+curl --data-binary @comic.zip "http://localhost:8080/convert?quality=auto"
+
+# 2. Poll the job until it reports "done" (or "error")
+curl http://localhost:8080/status/<job id>
+
+# 3. Download the converted archive once done
+curl -OJ http://localhost:8080/download/<job id>
 ```
 
 The AVIF quality can be chosen per request: `20` (Very Low), `33` (Low), `50` (High), `60` (Very High) or `auto` (the default). `auto` picks from the upload size: over 200MiB uses 33, over 50MiB uses 50, anything smaller uses 60.

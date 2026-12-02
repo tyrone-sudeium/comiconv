@@ -30,9 +30,11 @@ infer = "0.22.0"
 zune-jpegxl = "0.5.2"
 zune-core = "0.5.3"
 libavif = "0.14.0"
-axum = { version = "0.8", features = ["multipart"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+axum = { version = "0.8", features = ["multipart", "json"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 percent-encoding = "2.3.2"
+serde_json = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [lib]
 path = "src/lib.rs"
