@@ -18,13 +18,7 @@ use libavif::{AvifImage, Encoder as AvifEncoder};
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use sha2::{Digest, Sha256};
 use std::{
-    fmt::Display,
-    fs::{rename, File},
-    io::{self, Cursor, Read, Write},
-    net::TcpStream,
-    str::FromStr,
-    sync::{Arc, Mutex},
-    time::Duration,
+    fmt::Display, fs::{File, rename}, io::{self, Cursor, Read, Write}, net::TcpStream, str::FromStr, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}, time::Duration,
 };
 use thiserror::Error;
 use zune_core::{bit_depth::BitDepth, colorspace::ColorSpace, options::EncoderOptions};
@@ -111,6 +105,8 @@ impl Default for Converter {
     }
 }
 
+type ProgressCallback = Mutex<Box<dyn FnMut(f64) + Send + 'static>>;
+
 impl Converter {
     /// Takes a path to a file and converts it
     pub fn convert_file(self, file: &str) -> ConvResult<()> {
@@ -122,7 +118,7 @@ impl Converter {
         if !self.quiet {
             println!("Converting {}...", file);
         }
-        let data = self.convert(&buf, None)?;
+        let data = self.convert(&buf, None, None)?;
         if self.backup {
             rename(file, format!("{}.bak", file))?;
         }
@@ -148,12 +144,14 @@ impl Converter {
         Ok(())
     }
 
+    
     /// Takes contents of a file as a slice of bytes and return the new converted file as bytes.
     /// Optionally takes a stream to write progress information for the client (only really used by the server).
     pub fn convert(
         mut self,
         buf: &[u8],
         mut status_stream: Option<&mut TcpStream>,
+        progress_callback: Option<ProgressCallback>
     ) -> ConvResult<Vec<u8>> {
         self.speed = self.speed.clamp(0, 10);
         self.quality = self.quality.clamp(0, 100);
@@ -178,6 +176,7 @@ impl Converter {
         );
         let status_stream = status_stream.map(|stream| Arc::new(Mutex::new(stream)));
         let pb = Arc::new(Mutex::new(&mut bar));
+        let files_done = AtomicUsize::new(0);
         writer.extend(
             &archive
                 .entries()
@@ -192,6 +191,13 @@ impl Converter {
                                 stream.lock().unwrap().write_all(b"plus")?
                             }
                             pb.clone().lock().unwrap().inc(1);
+                            let count = files_done.fetch_add(1, Ordering::Relaxed) + 1;
+                            if let Some(ref cb_mutex) = progress_callback {
+                                if let Ok(mut cb) = cb_mutex.lock() {
+                                    cb((count as f64) / (file_count as f64));
+                                }
+                            }
+
                             ArcEntry::File(
                                 format!(
                                     "{}.{}",

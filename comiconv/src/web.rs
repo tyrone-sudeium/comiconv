@@ -27,26 +27,26 @@
 //! - `GET /download/{id}` the converted `.cbz`, once the job is done
 
 use axum::{
+    Json, Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Multipart, Path, State},
     extract::multipart::MultipartRejection,
     extract::rejection::{BytesRejection, FailedToBufferBody},
-    http::{header, HeaderMap, StatusCode, Uri},
+    extract::{DefaultBodyLimit, Multipart, Path, State},
+    http::{HeaderMap, StatusCode, Uri, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
 };
 use comiconv::{Converter, Format};
 use futures_util::Stream;
-use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::json;
 use std::{
     collections::HashMap,
     io,
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -83,15 +83,18 @@ impl AppState {
     }
 
     fn sweep_expired_at(&self, now: u64) {
-        self.jobs.lock().unwrap().retain(|_, job| match &job.status {
-            JobStatus::Done { .. } | JobStatus::Error(_) => job
-                .completed_at
-                .map(|done_at| now.saturating_sub(done_at) < JOB_EXPIRY_SECS)
-                .unwrap_or(true),
-            // keep queued/converting jobs until they finish, but drop ones that
-            // have been stuck for longer than an hour (e.g. a lost worker task)
-            _ => now.saturating_sub(job.created_at) < JOB_EXPIRY_SECS,
-        });
+        self.jobs
+            .lock()
+            .unwrap()
+            .retain(|_, job| match &job.status {
+                JobStatus::Done { .. } | JobStatus::Error(_) => job
+                    .completed_at
+                    .map(|done_at| now.saturating_sub(done_at) < JOB_EXPIRY_SECS)
+                    .unwrap_or(true),
+                // keep queued/converting jobs until they finish, but drop ones that
+                // have been stuck for longer than an hour (e.g. a lost worker task)
+                _ => now.saturating_sub(job.created_at) < JOB_EXPIRY_SECS,
+            });
     }
 }
 
@@ -103,7 +106,7 @@ fn now_secs() -> u64 {
 
 enum JobStatus {
     Queued,
-    Converting,
+    Converting { progress: f64 },
     Done { filename: String, size: usize },
     Error(String),
 }
@@ -128,7 +131,7 @@ fn new_job_id() -> String {
             .unwrap_or(0)
     });
     let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    return format!("{:x}{:08x}", *BASE, seq)
+    return format!("{:x}{:08x}", *BASE, seq);
 }
 
 fn router(state: AppState) -> Router {
@@ -146,7 +149,9 @@ fn router(state: AppState) -> Router {
 #[tokio::main]
 async fn main() {
     let state = AppState::new();
-    let addr = std::env::args().nth(1).unwrap_or_else(|| "127.0.0.1:8080".to_string());
+    let addr = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "127.0.0.1:8080".to_string());
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .unwrap_or_else(|e| panic!("failed to bind {addr}: {e}"));
@@ -225,7 +230,10 @@ async fn convert_multipart(
         None => None,
     };
     let Some((filename, data)) = file else {
-        return json_error(StatusCode::BAD_REQUEST, "expected a form field named 'file'");
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "expected a form field named 'file'",
+        );
     };
     start_job(data, filename, state, quality).await
 }
@@ -280,7 +288,7 @@ async fn run_job(
         .acquire_owned()
         .await
         .expect("semaphore closed");
-    set_status(&state, &id, JobStatus::Converting);
+    set_status(&state, &id, JobStatus::Converting { progress: 0.0 });
 
     let quality = quality.unwrap_or_else(|| auto_quality(data.len()));
     let converter = Converter {
@@ -290,7 +298,19 @@ async fn run_job(
         quality,
         ..Default::default()
     };
-    let converted = tokio::task::spawn_blocking(move || converter.convert(&data, None)).await;
+
+    let task_state = state.clone();
+    let task_id = id.clone();
+    let converted = tokio::task::spawn_blocking(move || {
+        converter.convert(
+            &data,
+            None,
+            Some(Mutex::new(Box::new(move |progress| {
+                set_status(&task_state, &task_id, JobStatus::Converting { progress });
+            }))),
+        )
+    })
+    .await;
     drop(slot);
 
     match converted {
@@ -332,7 +352,9 @@ async fn status(State(state): State<AppState>, Path(id): Path<String>) -> Respon
     };
     let body = match &job.status {
         JobStatus::Queued => json!({ "status": "queued" }),
-        JobStatus::Converting => json!({ "status": "converting" }),
+        JobStatus::Converting { progress } => {
+            json!({ "status": "converting", "progress": progress })
+        }
         JobStatus::Done { filename, size } => {
             json!({ "status": "done", "filename": filename, "size": size })
         }
@@ -355,9 +377,7 @@ async fn download(State(state): State<AppState>, Path(id): Path<String>) -> Resp
         match &job.status {
             JobStatus::Done { filename, .. } => (job.data.clone(), filename.clone()),
             // the error message already carries a "conversion failed:" prefix
-            JobStatus::Error(message) => {
-                return json_error(StatusCode::GONE, message.clone())
-            }
+            JobStatus::Error(message) => return json_error(StatusCode::GONE, message.clone()),
             _ => return json_error(StatusCode::CONFLICT, "conversion not finished yet"),
         }
     };
@@ -374,14 +394,17 @@ async fn download(State(state): State<AppState>, Path(id): Path<String>) -> Resp
         data,
         offset: 0,
     }));
-    res.headers_mut().insert(header::CONTENT_TYPE, "application/x-cbz".parse().unwrap());
+    res.headers_mut()
+        .insert(header::CONTENT_TYPE, "application/x-cbz".parse().unwrap());
     res.headers_mut().insert(
         header::CONTENT_DISPOSITION,
         content_disposition(&filename).parse().unwrap(),
     );
-    res.headers_mut().insert(header::CONTENT_LENGTH, length.into());
+    res.headers_mut()
+        .insert(header::CONTENT_LENGTH, length.into());
     // For compatibility, connections close once the file has been sent.
-    res.headers_mut().insert(header::CONNECTION, "close".parse().unwrap());
+    res.headers_mut()
+        .insert(header::CONNECTION, "close".parse().unwrap());
     res
 }
 
@@ -511,9 +534,7 @@ fn output_name(filename: Option<&str>) -> String {
 
     let sanitized: String = stem
         .chars()
-        .filter(|c| {
-            !c.is_control() && !matches!(*c, '/' | '\\' | '\0' | '"')
-        })
+        .filter(|c| !c.is_control() && !matches!(*c, '/' | '\\' | '\0' | '"'))
         .collect();
 
     let sanitized = if sanitized.trim().is_empty() {
@@ -551,7 +572,13 @@ const RFC5987_ENCODE: &AsciiSet = &NON_ALPHANUMERIC
 fn content_disposition(filename: &str) -> String {
     let fallback: String = filename
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let fallback = if fallback.trim().is_empty() {
         "download.cbz".to_string()
@@ -562,7 +589,7 @@ fn content_disposition(filename: &str) -> String {
         "attachment; filename=\"{}\"; filename*=UTF-8''{}",
         fallback,
         utf8_percent_encode(filename, &RFC5987_ENCODE)
-    )
+    );
 }
 
 const PAGE: &str = r#"<!doctype html>
@@ -704,6 +731,11 @@ const go = document.getElementById('go');
 const dl = document.getElementById('dl');
 const statusEl = document.getElementById('status');
 const fill = document.getElementById('fill');
+const percentFormatter = new Intl.NumberFormat('en-US', {
+    style: 'percent',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+});
 let pollTimer = null;
 let jobId = null;
 let jobFilename = 'converted.cbz';
@@ -758,7 +790,8 @@ async function pollStatus() {
     if (st.status === 'queued') {
         setStatus('Queued\u2026');
     } else if (st.status === 'converting') {
-        setStatus('Converting... please be patient.');
+        setStatus(`Converting (${percentFormatter.format(st.progress)})... please be patient.`);
+        fill.style.width = Math.round(st.progress * 100) + '%';
     } else if (st.status === 'done') {
         stopPolling();
         jobFilename = st.filename || 'converted.cbz';
@@ -798,7 +831,7 @@ go.onclick = () => {
         if (e.lengthComputable) {
             const pct = Math.round(e.loaded / e.total * 100);
             fill.style.width = pct + '%';
-            setStatus('Uploading\u2026 ' + pct + '%');
+            setStatus('Uploading\u2026 ' + percentFormatter.format(e.loaded / e.total));
         }
     };
     xhr.onload = () => {
@@ -870,11 +903,17 @@ mod tests {
     fn names() {
         assert_eq!(output_name(None), "converted.cbz");
         assert_eq!(output_name(Some("comic.zip")), "comic.cbz");
-        assert_eq!(output_name(Some("/tmp/my comic (1).cbz")), "my comic (1).cbz");
+        assert_eq!(
+            output_name(Some("/tmp/my comic (1).cbz")),
+            "my comic (1).cbz"
+        );
         assert_eq!(output_name(Some("a/b/c.tar.zip")), "c.tar.cbz");
         assert_eq!(output_name(Some("weird<name>.zip")), "weird<name>.cbz");
         assert_eq!(output_name(Some("weird<name>.zip")), "weird<name>.cbz");
-        assert_eq!(output_name(Some("[This] {Is A Test}! ♡日本語.cbz")), "[This] {Is A Test}! ♡日本語.cbz");
+        assert_eq!(
+            output_name(Some("[This] {Is A Test}! ♡日本語.cbz")),
+            "[This] {Is A Test}! ♡日本語.cbz"
+        );
     }
 
     #[test]
@@ -882,9 +921,14 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             header::CONTENT_DISPOSITION,
-            "form-data; name=\"file\"; filename=\"comic.zip\"".parse().unwrap(),
+            "form-data; name=\"file\"; filename=\"comic.zip\""
+                .parse()
+                .unwrap(),
         );
-        assert_eq!(filename_from_content_disposition(&headers).as_deref(), Some("comic.zip"));
+        assert_eq!(
+            filename_from_content_disposition(&headers).as_deref(),
+            Some("comic.zip")
+        );
         let empty = HeaderMap::new();
         assert_eq!(filename_from_content_disposition(&empty), None);
     }
@@ -915,7 +959,9 @@ mod tests {
         let ids: Vec<String> = (0..100).map(|_| new_job_id()).collect();
         assert_eq!(
             ids.len(),
-            ids.into_iter().collect::<std::collections::HashSet<_>>().len()
+            ids.into_iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
         );
     }
 
@@ -944,7 +990,7 @@ mod tests {
             (
                 "in-progress".to_string(),
                 Job {
-                    status: JobStatus::Converting,
+                    status: JobStatus::Converting { progress: 0.0 },
                     data: None,
                     created_at: now.saturating_sub(JOB_EXPIRY_SECS - 60),
                     completed_at: None,
@@ -954,7 +1000,7 @@ mod tests {
             (
                 "stuck".to_string(),
                 Job {
-                    status: JobStatus::Converting,
+                    status: JobStatus::Converting { progress: 0.0 },
                     data: None,
                     created_at: now.saturating_sub(JOB_EXPIRY_SECS + 1),
                     completed_at: None,
